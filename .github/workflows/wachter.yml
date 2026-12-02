@@ -1,0 +1,42 @@
+name: kerstcircus-wachter
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Stuur testmelding"
+        type: boolean
+        default: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install playwright && playwright install --with-deps chromium
+      - run: python wachter.py
+        env:
+          # Gewenste voorstellingen, gescheiden door komma's. Leeg ("") = alles.
+          WENSEN: "25 dec 12:00, 25 dec 16:00, 25 dec 20:00, 26 dec 12:00, 26 dec 16:00, 26 dec 20:00"
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TEST: ${{ inputs.test }}
+      - uses: actions/cache/restore@v4
+        if: always()
+        with:
+          path: gezien.json
+          key: gezien-${{ github.run_id }}
+          restore-keys: gezien-
+      - run: python alternatief.py
+        if: always()
+        env:
+          WENSEN: "25 dec 12:00, 25 dec 16:00, 25 dec 20:00, 26 dec 12:00, 26 dec 16:00, 26 dec 20:00"
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: gezien.json
+          key: gezien-${{ github.run_id }}-${{ github.run_attempt }}
