@@ -1,89 +1,92 @@
-"""Kijkt bij twee doorverkopers naar kaarten voor 25 en 26 december.
-Meldt alleen als er iets nieuws is. Koopt niets."""
+"""Kijkt bij twee doorverkopers (GoTicketShop en TopTicketShop) naar kaarten voor
+de gewenste voorstellingen. Meldt alleen wat nieuw is. Koopt niets.
+
+Een storing bij een doorverkoper geeft een waarschuwing, maar laat de run niet
+mislukken (dus geen foutmail): de check bij Carre zelf is de belangrijkste.
+
+Testen zonder browser:  python alternatief.py --html gts.html tts.html
+"""
 import json, os, re, sys
 import wachter
 
-GTS = "https://www.goticketshop.nl/wereldkerstcircus-tickets/"
-TTS = "https://www.topticketshop.nl/wereldkerstcircus"
 STAAT = "gezien.json"
-AANTAL = 2
+AANTAL = 2   # zoveel kaarten zijn er minimaal nodig
 
-def laad(url):
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = p.chromium.launch()
-        pagina = b.new_page(locale="nl-NL")
-        antwoord = pagina.goto(url, wait_until="domcontentloaded", timeout=60000)
-        if antwoord and antwoord.status >= 400:
-            raise RuntimeError(f"site weigert of faalt (status {antwoord.status})")
-        pagina.wait_for_timeout(8000)
-        uit = pagina.content(), pagina.inner_text("body")
-        b.close()
-        return uit
 
-def goticketshop(html, tekst):
-    alle = {}
-    for blok in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
-        try:
-            data = json.loads(blok)
-        except ValueError:
-            continue
-        for dag in ("2026-12-25", "2026-12-26"):
-            wachter.DATUMS = dag
-            for ev in wachter.zoek(data):
-                sleutel = f"{dag[8:]} dec {ev['startDate'][11:16]}"
-                alle[sleutel] = "instock" in json.dumps(ev.get("offers", "")).lower()
+def te_koop(html):
+    """{'26 dec 16:00': {'url': ..., 'prijs': ...}} volgens de JSON-LD van de site."""
+    alle = [ev for d in wachter.ld_json(html) for ev in wachter.evenementen(d, ("20",))]
     if not alle:
-        raise RuntimeError("geen voorstellingen gelezen")
-    return {k: "aantal onbekend" for k, vrij in alle.items() if vrij}
-
-def topticketshop(html, tekst):
-    kop = r"(\d{1,2})\s+december\s+2026\s+(\d{1,2}:\d{2})"
-    delen = list(re.finditer(kop, tekst, re.I))
-    if not delen:
-        # Laat zien wat de bot kreeg, zodat het patroon aangepast kan worden
-        i = max(tekst.lower().find("dec"), 0)
-        print("--- DIAGNOSE start ---")
-        print("Lengte:", len(tekst))
-        print(tekst[:400])
-        print("--- rond eerste 'dec' ---")
-        print(tekst[max(i - 300, 0):i + 900])
-        print("--- DIAGNOSE einde ---")
-        raise RuntimeError("geen voorstellingen gelezen")
+        raise RuntimeError("geen enkele voorstelling in de pagina gevonden; is de site veranderd?")
     uit = {}
-    for i, m in enumerate(delen):
-        eind = delen[i + 1].start() if i + 1 < len(delen) else m.end() + 300
-        n = re.search(r"Nog\s+(\d+)\s+beschikbaar", tekst[m.end():eind], re.I)
-        if m[1] in ("25", "26") and n and int(n[1]) >= AANTAL:
-            uit[f"{m[1]} dec {m[2]}"] = f"{n[1]} beschikbaar"
+    for ev in alle:
+        if not str(ev["startDate"]).startswith(wachter.DATUMS):
+            continue
+        for o in wachter.offers(ev):
+            if wachter.status(o) in wachter.VRIJ:
+                uit.setdefault(wachter.sleutel(ev["startDate"]),
+                               {"url": o.get("url") or "", "prijs": o.get("price") or o.get("lowPrice")})
     return uit
 
+
+def goticketshop(html):
+    return {k: dict(v, aantal=None) for k, v in te_koop(html).items()}
+
+
+def topticketshop(html):
+    # Elke voorstelling is een kaartje <a data-track-value="143854" ...>...Nog 2 beschikbaar...</a>
+    aantallen = {}
+    for nr, kaart in re.findall(r'data-track-value="(\d+)"(.*?)</a>', html, re.S):
+        n = re.search(r"Nog\s+(\d+)\s+beschikbaar", re.sub(r"<[^>]+>", " ", kaart), re.I)
+        if n:
+            aantallen[nr] = int(n[1])
+    uit = {}
+    for k, v in te_koop(html).items():
+        aantal = aantallen.get(v["url"].rstrip("/").rsplit("/", 1)[-1])
+        if aantal is None or aantal >= AANTAL:   # geen aantal genoemd = meestal ruim voorradig
+            uit[k] = dict(v, aantal=aantal)
+    return uit
+
+
+SITES = (
+    ("GoTicketShop", "https://www.goticketshop.nl/wereldkerstcircus-tickets/", goticketshop),
+    ("TopTicketShop", "https://www.topticketshop.nl/wereldkerstcircus", topticketshop),
+)
+
+
+def omschrijf(k, v):
+    delen = [f"nog {v['aantal']}" if v["aantal"] else "aantal onbekend"]
+    if v["prijs"]:
+        delen.append(f"vanaf EUR {float(v['prijs']):.0f} p.p.")
+    return f"{k} ({', '.join(delen)})"
+
+
 def main():
-    wensen = [w.strip() for w in os.environ.get("WENSEN", "").split(",") if w.strip()]
+    testbestanden = sys.argv[2:] if len(sys.argv) > 2 and sys.argv[1] == "--html" else None
+    w = wachter.wensen()
     try:
         with open(STAAT) as f:
             gezien = json.load(f)
     except (OSError, ValueError):
         gezien = {}
-    fout = False
-    for naam, url, lees in (("GoTicketShop", GTS, goticketshop), ("TopTicketShop", TTS, topticketshop)):
+    for i, (naam, url, lees) in enumerate(SITES):
         try:
-            gevonden = lees(*laad(url))
+            html = open(testbestanden[i], encoding="utf-8").read() if testbestanden else wachter.haal_html(url)
+            gevonden = lees(html)
         except Exception as e:
-            print(f"FOUT {naam}: {e}")
-            fout = True
+            print(f"::warning::{naam} kon niet gelezen worden: {e}")
             continue
-        gevonden = {k: v for k, v in gevonden.items() if not wensen or k in wensen}
-        print(naam, gevonden)
+        gevonden = {k: v for k, v in gevonden.items() if not w or k in w}
+        print(naam + ":", {k: omschrijf(k, v) for k, v in gevonden.items()} or "niets te koop")
         nieuw = sorted(set(gevonden) - set(gezien.get(naam, [])))
         if nieuw:
-            tekst = "; ".join(f"{k} ({gevonden[k]})" for k in nieuw)
-            wachter.URL = url   # tik op de melding opent deze site
-            wachter.meld(f"Doorverkoop {naam}", tekst + ". Let op: vaak duurder dan Carre.")
+            tekst = "; ".join(omschrijf(k, gevonden[k]) for k in nieuw)
+            link = gevonden[nieuw[0]]["url"] or url
+            wachter.meld(f"Doorverkoop {naam}", tekst + ". Let op: doorverkoop, vaak duurder dan bij Carre.", link)
         gezien[naam] = sorted(gevonden)
     with open(STAAT, "w") as f:
         json.dump(gezien, f)
-    sys.exit(1 if fout else 0)
+
 
 if __name__ == "__main__":
     main()
